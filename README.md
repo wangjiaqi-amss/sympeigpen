@@ -16,7 +16,7 @@ The code solves this problem via the Trace-Penalty Model (TPM) with an
 enhanced BB method (SympEigPen), and compares against Riemannian
 optimization, L-BFGS, and TNC.
 
-Author: Jiaqi Wang (LSEC, AMSS), Nachuan Xiao (SSE, CUHK-SZ), Xin Liu (LSEC, AMSS)
+Author: Jiaqi Wang (LSEC, AMSS), Nachuan Xiao (SDS, CUHK-SZ), Xin Liu (LSEC, AMSS)
 
 
 ================================================================================
