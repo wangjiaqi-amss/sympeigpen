@@ -69,6 +69,7 @@ Common options:
 | `--time-limit S` | per-solve wall-clock budget in seconds (default `3600`) |
 | `--quick` | tiny problem sizes for a smoke test |
 | `--laptop` | (`scaling` only) sizes that fit in 16 GB |
+| `--reference {eigs,direct,validated}` | (`scaling` only) reference basis for `E` (default `eigs`) |
 
 ---
 
@@ -151,64 +152,3 @@ Every experiment writes to the output directory (`results/` by default):
 * `*.csv` / `*.json` — one row per run (wall-clock time, iteration counts,
   subspace error `E`, relative residue `R`, relative eigenvalue error `Δ`,
   termination status).
-
-Reported times include the optimization, internal SRR restarts and one final SRR
-recovery; matrix construction and final accuracy evaluation are timed separately.
-
-For Table 6, the `eigs` column reports only the ARPACK wall-clock time, whereas
-the four optimization methods also report `E` and `R`.  A reference basis is
-obtained from a direct Williamson decomposition for small instances or from a
-validated high-accuracy `SympEigPen` solve for larger instances.  If no
-validated reference is available, the most accurate run of the same row is used
-as the reference and is flagged as `best-run_scaling` in the CSV; `E` is
-reported as `--` only when no such run exists.
-
----
-
-## Implementation notes
-
-* **Seeds.** All randomised components use an explicit generator initialized with
-  the requested seed (default 42); iteration counts are deterministic for a fixed
-  BLAS, wall-clock times are machine-dependent.
-* **Dense family.** `A = (G + Gᵀ)/2` with `G` standard normal, affinely rescaled to
-  `[1, n]`; this is the construction that reproduces the published dense rows.
-* **Riemannian baseline.** The Manopt trial step and Zhang–Hager line search above
-  reproduce the reported RM iteration counts; `step_rule="bb", line_search="gll"`
-  switches to the alternating Barzilai–Borwein rule used by the penalty methods.
-* **Penalty safeguard.** Algorithm 2 sets `β ← η max_j(D_fin)_{jj}`, which is not
-  guaranteed to stay above `d_p`; pass `beta_floor=problem.beta_sug`
-  (or `Settings(beta_floor=True)`) to enforce `β > d_p`.
-* **Reference bases.** `compute_reference` uses a direct Williamson decomposition
-  for small instances and, for larger instances, a validated high-accuracy
-  `SympEigPen` solve (tolerance `1e-10`, accepted only when the relative residue is
-  at most `1e-8`).  If no validated reference is available, `run_scaling` uses the
-  most accurate run of the same row as the reference and flags it as
-  `best-run_scaling` in the CSV; `E` is reported as `--` only when no such run
-  exists.  The relative residue `R` is always reported.
-* **eigs baseline.** The `eigs` timing is measured by actually running
-  `scipy.sparse.linalg.eigs` on `J_n A` with `which="SM"`, tolerance `1e-10`,
-  a standard-normal starting vector seeded with 42, and `maxiter=5000`.
-* **Table 6 at large `n`.** The dense row `n = 12800` needs a 5.2 GB matrix, and the
-  sparse/low-rank rows at `n = 25600, 51200` are expensive because of the
-  Manopt-step RM and the shift-free ARPACK `which="SM"`.  Use `--laptop` for a
-  16 GB machine or raise `--time-limit` on a larger one.  If the validated
-  reference is unavailable for a large instance, the `E` entries for that row are
-  computed against the most accurate run of the same row, as described above.
-
----
-
-## Citation
-
-```bibtex
-@article{WangXiaoLiu2026SympEigPen,
-  author  = {Wang, Jiaqi and Xiao, Nachuan and Liu, Xin},
-  title   = {Exact Quadratic Penalty Function for Symplectic Eigenvalue Problem},
-  journal = {Computational Optimization and Applications},
-  year    = {2026},
-  note    = {Manuscript COAP-D-26-00763}
-}
-```
-
-## License
-
-MIT
