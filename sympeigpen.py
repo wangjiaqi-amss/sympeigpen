@@ -582,27 +582,37 @@ class SnapshotRecorder:
     def maybe_append(self, it: int, X: np.ndarray, elapsed: float) -> None:
         if it < self._next:
             return
-        self.history.append((float(elapsed), X.copy()))
+        self.force_append(X, elapsed)
         self._next = it + self._stride
-        if len(self.history) >= 2 * self.max_snapshots:
-            self.history = self.history[::2] + [self.history[-1]]
-            self._stride *= 2
 
     def force_append(self, X: np.ndarray, elapsed: float) -> None:
         """Append one snapshot unconditionally (e.g. a restart point)."""
-        self.history.append((float(elapsed), X.copy()))
         if len(self.history) >= 2 * self.max_snapshots:
-            self.history = self.history[::2]
+            self.history[:] = self.history[::2]
+            self._stride *= 2
+        self.history.append((float(elapsed), X.copy()))
 
 
 class Timer:
-    """Wall-clock timer (``perf_counter``)."""
+    """Wall-clock solve time, excluding convergence-checkpoint bookkeeping."""
 
     def __init__(self):
         self._t0 = time.perf_counter()
+        self._recording_seconds = 0.0
 
     def __call__(self) -> float:
-        return time.perf_counter() - self._t0
+        return time.perf_counter() - self._t0 - self._recording_seconds
+
+    def checkpoint(self, recorder: SnapshotRecorder, X: np.ndarray, it: int | None = None):
+        started = time.perf_counter()
+        elapsed = started - self._t0 - self._recording_seconds
+        try:
+            if it is None:
+                recorder.force_append(X, elapsed)
+            else:
+                recorder.maybe_append(it, X, elapsed)
+        finally:
+            self._recording_seconds += time.perf_counter() - started
 
 
 def gll_search(fun, X: np.ndarray, G: np.ndarray, gamma: float, window_max: float,
@@ -726,8 +736,7 @@ def sympeigpen_b(
     """
     counters = Counters() if counters is None else counters
     tpm = TPM(problem.matvec, problem.n, problem.p, beta, counters)
-    local_timer = Timer()
-    now = clock if clock is not None else local_timer
+    now = Timer() if clock is None else clock
 
     X = np.array(X0, dtype=float)
     fval, AX = tpm.f_ax(X)
@@ -746,7 +755,7 @@ def sympeigpen_b(
             status = "stage"
             break
         if recorder is not None:
-            recorder.maybe_append(k, X, now())
+            now.checkpoint(recorder, X, counters.iters)
 
         gamma = _clip(bb_step(k, S_prev, Z_prev, gamma_init), gamma_lo, gamma_hi)
         if rng is not None and xi_bounds is not None:
@@ -884,7 +893,7 @@ def sympeigpen(
         X = S * np.sqrt(np.clip(1.0 - Dm / beta, 0.0, None))[None, :]
         stage_tol *= stage_decay
         if recorder is not None:
-            recorder.force_append(X, clock())  # one snapshot per restart
+            clock.checkpoint(recorder, X)  # one snapshot per restart
 
     if recorder is not None:
         history = recorder.history
@@ -934,8 +943,7 @@ def gradient_descent(
     """Gradient descent with a monotone Armijo line search."""
     counters = Counters() if counters is None else counters
     tpm = TPM(problem.matvec, problem.n, problem.p, beta, counters)
-    timer = Timer()
-    now = clock if clock is not None else timer
+    now = Timer() if clock is None else clock
 
     X = np.array(X0, dtype=float)
     fval, AX = tpm.f_ax(X)
@@ -950,7 +958,7 @@ def gradient_descent(
             status = "converged"
             break
         if recorder is not None:
-            recorder.maybe_append(it, X, now())
+            now.checkpoint(recorder, X, it)
 
         trial = min(2.0 * step, gamma_hi)
         g2 = float(np.sum(G * G))
@@ -1075,8 +1083,7 @@ def riemannian_gradient(
     counters = Counters() if counters is None else counters
     p = problem.p if p is None else p
     Jp = symplectic_matrix(p)
-    local_timer = Timer()
-    now = clock if clock is not None else local_timer
+    now = Timer() if clock is None else clock
     deadline = None if time_limit is None else time_limit  # measured by `now`
     t_start = now()
 
@@ -1104,7 +1111,7 @@ def riemannian_gradient(
             status = "converged"
             break
         if recorder is not None:
-            recorder.maybe_append(k, X, now())
+            now.checkpoint(recorder, X, k)
 
         # ---- trial step ---------------------------------------------------
         if step_rule == "manopt":
@@ -1211,7 +1218,6 @@ class _PenaltyCallback:
         self.tpm = tpm
         self.recorder = recorder
         self.clock = clock if clock is not None else Timer()
-        self.n_evals = 0
         self.shape = shape
         self.tol = tol
         self.deadline = deadline
@@ -1223,7 +1229,7 @@ class _PenaltyCallback:
     # -- helpers -----------------------------------------------------------
 
     def _check_time(self):
-        if self.deadline is not None and time.perf_counter() > self.deadline:
+        if self.deadline is not None and self.clock() > self.deadline:
             raise _TimeLimit
 
     def _eval(self, x):
@@ -1236,8 +1242,7 @@ class _PenaltyCallback:
         self._x_last = x.copy()
         self._payload = (fval, G, AX)
         if self.recorder is not None:
-            self.n_evals += 1
-            self.recorder.maybe_append(self.n_evals, X, self.clock())
+            self.clock.checkpoint(self.recorder, X, self.tpm.counters.f_evals)
         return self._payload
 
     # -- interface used by scipy ------------------------------------------
@@ -1262,9 +1267,8 @@ def _run_scipy(method: str, problem, X0, beta, *, tol, maxfun, maxls, time_limit
                clock: Timer | None = None) -> SolverResult:
     counters = Counters() if counters is None else counters
     tpm = TPM(problem.matvec, problem.n, problem.p, beta, counters)
-    timer = Timer()
-    now = clock if clock is not None else timer
-    deadline = None if time_limit is None else time.perf_counter() + time_limit
+    now = Timer() if clock is None else clock
+    deadline = None if time_limit is None else now() + time_limit
     wrapper = _PenaltyCallback(tpm, X0.shape, tol, deadline, recorder, now)
 
     options = {"maxfun": int(maxfun), "ftol": 0.0, "gtol": 0.0}
@@ -1876,8 +1880,8 @@ def run(
             rec.Delta = relative_eigenvalue_error(res.d, reference.d)
         return rec
 
-    clock = Timer()
     recorder = SnapshotRecorder() if record else None
+    clock = Timer()
     result = _solve(method, problem, beta, seed=seed, recorder=recorder, clock=clock,
                     time_limit=time_limit, tol=tol, kwargs=kwargs)
 
@@ -1996,10 +2000,10 @@ import numpy as np
 
 
 _STYLE = {
-    "rm": dict(label="Riemannian", linestyle=(0, (1, 1.5)), linewidth=2.6, color="#1f77b4"),
-    "lbfgs": dict(label="TPM-LBFGS", linestyle="--", linewidth=2.2, color="#ff7f0e"),
-    "tnc": dict(label="TPM-TNC", linestyle="-.", linewidth=2.2, color="#2ca02c"),
-    "sympeigpen": dict(label="TPM-SympEigPen", linestyle="-", linewidth=2.2, color="#d62728"),
+    "rm": dict(label="Riemannian", linestyle=(0, (1, 1.5)), linewidth=3.6, color="#1f77b4"),
+    "lbfgs": dict(label="TPM-LBFGS", linestyle="--", linewidth=3.2, color="#ff7f0e"),
+    "tnc": dict(label="TPM-TNC", linestyle="-.", linewidth=3.2, color="#2ca02c"),
+    "sympeigpen": dict(label="TPM-SympEigPen", linestyle="-", linewidth=3.2, color="#d62728"),
 }
 
 
@@ -2012,11 +2016,14 @@ def _mpl():
     import matplotlib.pyplot as plt
 
     plt.rcParams.update({
-        "font.size": 13,
+        "font.size": 16,
+        "xtick.labelsize": 15,
+        "ytick.labelsize": 15,
         "axes.grid": True,
         "grid.linestyle": "--",
         "grid.alpha": 0.35,
         "figure.dpi": 120,
+        "savefig.dpi": 300,
         "savefig.bbox": "tight",
     })
     return plt
@@ -2038,6 +2045,7 @@ def plot_convergence(histories: dict, *, family: str, panels, outfile: str | Pat
         Destination ``.png``/``.pdf``.
     """
     plt = _mpl()
+    family_title = "Sparse+Lowrank" if family == "lowrank" else family.capitalize()
     fig, axes = plt.subplots(2, 3, figsize=(13.5, 7.4), sharey=False)
     axes = np.atleast_2d(axes)
     for ax, (n, p) in zip(axes.ravel(), panels):
@@ -2052,13 +2060,13 @@ def plot_convergence(histories: dict, *, family: str, panels, outfile: str | Pat
                 continue
             ax.semilogy(ts[mask], es[mask], markevery=max(1, mask.sum() // 25),
                         markersize=4.0, **style)
-        ax.set_title(f"{family.capitalize()} $A$, $n={n}$, $p={p}$", fontsize=12.5)
+        ax.set_title(f"{family_title} $A$, $n={n}$, $p={p}$", fontsize=16)
         ax.set_xlabel("Wall-clock time (seconds)")
         ax.set_ylabel(ylabel if ax is axes.ravel()[0] else "")
         ax.grid(True, which="both", alpha=0.3)
     handles = [plt.Line2D([], [], **style) for style in _STYLE.values()]
     fig.legend(handles, [s["label"] for s in _STYLE.values()], loc="upper center",
-               ncol=4, frameon=True, fancybox=True, fontsize=14, bbox_to_anchor=(0.5, 1.04))
+               ncol=4, frameon=True, fancybox=True, fontsize=17, bbox_to_anchor=(0.5, 1.04))
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     outfile = Path(outfile)
     outfile.parent.mkdir(parents=True, exist_ok=True)
@@ -2123,15 +2131,17 @@ def run_method(method: str, problem: Problem, beta: float | None, reference: Ref
 def subspace_history(record: RunRecord, reference: Reference) -> list[tuple[float, float]]:
     """Map a run's snapshots to ``(seconds, subspace error)`` pairs."""
 
-    if not reference.valid or not record.history:
+    if not reference.valid:
         return []
-    out = []
+    errors = {}
     for seconds, X in record.history:
         try:
-            out.append((float(seconds), subspace_error(X, reference.X)))
+            errors[float(seconds)] = subspace_error(X, reference.X)
         except np.linalg.LinAlgError:  # pragma: no cover - numerical accident
             continue
-    return out
+    if record.E is not None:
+        errors[record.seconds] = record.E
+    return list(errors.items())
 
 
 class Results:
